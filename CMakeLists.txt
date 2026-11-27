@@ -40,6 +40,8 @@ include(boards/modxo_pinout.cmake)
 
 add_compile_definitions(PICO_CLOCK_ADJUST_PERI_CLOCK_WITH_SYS_CLOCK=1)
 add_compile_definitions(PICO_FLASH_SPI_CLKDIV=6)
+# oxos_debug: tud_task runs in core 1's loop (src/main.c), not in pico_stdio_usb's background interrupt; bigger USB serial buffers.
+add_compile_definitions(PICO_STDIO_USB_ENABLE_IRQ_BACKGROUND_TASK=0 CFG_TUD_CDC_RX_BUFSIZE=512 CFG_TUD_CDC_TX_BUFSIZE=512)
 
 # Pull in Raspberry Pi Pico SDK (must be before project)
 include(pico_sdk_import.cmake)

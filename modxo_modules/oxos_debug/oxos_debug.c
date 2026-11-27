@@ -59,10 +59,11 @@ static volatile uint32_t oxos_resets_on, oxos_resets_off, oxos_powerups;
 static repeating_timer_t oxos_timer;
 static uint32_t oxos_ticks;
 static uint32_t oxos_last_sig;
-static char oxos_out[400];   // status line still to send (the CDC buffer takes 64 bytes at a time)
-static int oxos_out_len, oxos_out_pos;
-static absolute_time_t oxos_release;
-static bool oxos_pressing;
+static char oxos_out[400];               // the next status line, built by the timer (core 0)
+static volatile int oxos_line_len;       // its length once complete; 0 = free. The USB pump (core 1) sends it whole, then frees it
+static volatile absolute_time_t oxos_release; // when the press ends (set by the pump on core 1, checked by the timer)
+static volatile bool oxos_pressing;            // the power pin is pressed
+static bool oxos_command;                      // the pump saw 0xFD: the next byte from the PC is a command
 
 // POST codes are queued here and sent from the timer (the CDC buffer may be full when the code arrives).
 static volatile uint8_t oxos_post_q[1024];
@@ -85,24 +86,11 @@ static bool oxos_tick(repeating_timer_t *t)
         gpio_put(OXOS_POWER_PIN, OXOS_POWER_IDLE);
         oxos_pressing = false;
     }
-    // First memory reads after each LPC reset: one 0xFC line per 4 reads once a line is free.
-    // Drain queued POST codes first (two bytes each), between status lines only.
-    if (oxos_out_pos == oxos_out_len && tud_cdc_connected()) {
-        bool sent = false;
-        while (oxos_post_tail != oxos_post_head && tud_cdc_write_available() >= 2) {
-            uint8_t rec[2] = {0xFE, oxos_post_q[oxos_post_tail % sizeof oxos_post_q]};
-            tud_cdc_write(rec, 2);
-            oxos_post_tail++;
-            sent = true;
-        }
-        if (sent)
-            tud_cdc_write_flush();
-    }
     uint32_t iow = lpc_cycle_count[1];
     bool quiet = iow == oxos_last_iow;
     oxos_last_iow = iow;
     // Memory cycles outside the flash window, 4 per line (they show the kernel touching physical memory nobody owns).
-    if (quiet && oxos_out_pos == oxos_out_len && tud_cdc_connected() && oxos_odd_sent < lpc_odd_n) {
+    if (quiet && oxos_line_len == 0 && tud_cdc_connected() && oxos_odd_sent < lpc_odd_n) {
         if (lpc_odd_n - oxos_odd_sent > 64)
             oxos_odd_sent = lpc_odd_n - 64;
         int n = snprintf(oxos_out, sizeof oxos_out, "\xfc" "odd %lu:", oxos_odd_sent);
@@ -112,20 +100,20 @@ static bool oxos_tick(repeating_timer_t *t)
                           lpc_odd_addr[i], lpc_odd_data[i]);
         }
         oxos_out[n++] = '\n';
-        oxos_out_len = n;
-        oxos_out_pos = 0;
+        __dmb();
+        oxos_line_len = n;
     }
-    if (quiet && oxos_out_pos == oxos_out_len && tud_cdc_connected() && oxos_trace_sent + 4 <= lpc_trace_n) {
+    if (quiet && oxos_line_len == 0 && tud_cdc_connected() && oxos_trace_sent + 4 <= lpc_trace_n) {
         int n = snprintf(oxos_out, sizeof oxos_out, "\xfc" "trace %2lu:", oxos_trace_sent);
         for (int k = 0; k < 4; k++, oxos_trace_sent++)
             n += snprintf(oxos_out + n, sizeof oxos_out - n, " %08lx=%02x", lpc_trace_addr[oxos_trace_sent],
                           lpc_trace_data[oxos_trace_sent]);
         oxos_out[n++] = '\n';
-        oxos_out_len = n;
-        oxos_out_pos = 0;
+        __dmb();
+        oxos_line_len = n;
     }
     // Every 5 s: the first bytes of flash bank 1 (where the BIOS image lives) and of offset 0x70 in it.
-    if (quiet && oxos_ticks % 250 == 125 && oxos_out_pos == oxos_out_len && tud_cdc_connected()) {
+    if (quiet && oxos_ticks % 250 == 125 && oxos_line_len == 0 && tud_cdc_connected()) {
         const volatile uint8_t *f = (const volatile uint8_t *)0x10040000;
         int n = snprintf(oxos_out, sizeof oxos_out, "\xfc" "flash 10040000:");
         for (int k = 0; k < 16; k++)
@@ -134,14 +122,14 @@ static bool oxos_tick(repeating_timer_t *t)
         for (int k = 0x70; k < 0x78; k++)
             n += snprintf(oxos_out + n, sizeof oxos_out - n, " %02x", f[k]);
         oxos_out[n++] = '\n';
-        oxos_out_len = n;
-        oxos_out_pos = 0;
+        __dmb();
+        oxos_line_len = n;
     }
     if (++oxos_ticks % 25 == 0 && tud_cdc_connected()) {
         uint32_t sig = gpio_get(LPC_ON) | gpio_get(LPC_RESET) << 1 | gpio_get(GPIO_D0) << 2;
         for (int i = 0; i < 4; i++)
             sig = sig * 31 + lpc_cycle_count[i];
-        if (quiet && (sig != oxos_last_sig || oxos_ticks % 250 == 0) && oxos_out_pos == oxos_out_len) {
+        if (quiet && (sig != oxos_last_sig || oxos_ticks % 250 == 0) && oxos_line_len == 0) {
             int n = snprintf(oxos_out, sizeof oxos_out,
                              "\xfc" "3v3=%d lreset=%d d0=%d ior=%lu/%04lx iow=%lu/%04lx memw=%lu/%08lx memr=%lu/%08lx tr=%lu/%lu rst=%lu/%lu pwr=%lu last-iow",
                              gpio_get(LPC_ON), gpio_get(LPC_RESET), gpio_get(GPIO_D0),
@@ -151,28 +139,55 @@ static bool oxos_tick(repeating_timer_t *t)
                 n += snprintf(oxos_out + n, sizeof oxos_out - n, " %04lx=%02lx", lpc_iow_ring[k % 16] >> 8,
                               lpc_iow_ring[k % 16] & 0xFF);
             oxos_out[n++] = '\n';
-            oxos_out_len = n < (int)sizeof oxos_out ? n : (int)sizeof oxos_out - 1;
-            oxos_out_pos = 0;
+            __dmb();
+            oxos_line_len = n < (int)sizeof oxos_out ? n : (int)sizeof oxos_out - 1;
             oxos_last_sig = sig;
         }
     }
-    if (oxos_out_pos < oxos_out_len && tud_cdc_connected()) {
-        oxos_out_pos += tud_cdc_write(oxos_out + oxos_out_pos, oxos_out_len - oxos_out_pos);
-        tud_cdc_write_flush();
-    }
-    if (tud_cdc_connected() && tud_cdc_available() >= 2) {
-        uint8_t b;
-        if (tud_cdc_peek(&b) && b == 0xFD) {
-            uint8_t cmd[2];
-            tud_cdc_read(cmd, 2);
-            if (cmd[1] == 'P' && !oxos_pressing) {
-                gpio_put(OXOS_POWER_PIN, OXOS_POWER_PRESSED);
-                oxos_release = make_timeout_time_ms(OXOS_POWER_PRESS_MS);
-                oxos_pressing = true;
-            }
-        }
-    }
     return true;
+}
+
+// The USB pump (core 1, uart_16550.c): a byte from the PC. 0xFD 'P' presses the power button, wherever it is in the stream: queued bytes the Xbox has
+// not read, or a GDB stub reading every byte, can no longer hold it back.
+bool uart_16550_host_byte(uint8_t byte)
+{
+    if (oxos_command) {
+        oxos_command = false;
+        if (byte == 'P' && !oxos_pressing) {
+            gpio_put(OXOS_POWER_PIN, OXOS_POWER_PRESSED);
+            oxos_release = make_timeout_time_ms(OXOS_POWER_PRESS_MS);
+            __dmb();
+            oxos_pressing = true;
+        }
+        return true;
+    }
+    if (byte == 0xFD) {
+        oxos_command = true;
+        return true;
+    }
+    return false;
+}
+
+// The USB pump (core 1): POST codes, then a waiting status line, each record whole (a status line is never cut by COM1 bytes, so the PC can take
+// it out of the stream and leave COM1's bytes as they were).
+void uart_16550_idle_writes(void)
+{
+    bool wrote = false;
+    while (oxos_post_tail != oxos_post_head && tud_cdc_write_available() >= 2) {
+        uint8_t rec[2] = {0xFE, oxos_post_q[oxos_post_tail % sizeof oxos_post_q]};
+        tud_cdc_write(rec, 2);
+        oxos_post_tail++;
+        wrote = true;
+    }
+    int len = oxos_line_len;
+    if (len && (int)tud_cdc_write_available() >= len) {
+        __dmb();
+        tud_cdc_write(oxos_out, len);
+        oxos_line_len = 0;
+        wrote = true;
+    }
+    if (wrote)
+        tud_cdc_write_flush();
 }
 
 static void oxos_debug_init(void)

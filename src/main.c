@@ -45,6 +45,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <uart_16550.h>
 #include <modxo/lpc_interface.h>
 #include <hardware/flash.h>
+#include "tusb.h"
 
 #if !PICO_RP2040
 #include <hardware/structs/qmi.h>
@@ -65,14 +66,16 @@ bool xbox_active = false;
 
 void modxo_init_interrupts_core1();
 
+// Core 1 owns the USB serial port: TinyUSB's task and the UART's pump run only here (oxos_debug: the LPC interrupt on core 0 never calls TinyUSB).
 void core1_main()
 {
     while (true)
     {
+        tud_task();
+        uart_16550_pump();
         if(xbox_active) {
             modxo_poll_core1();
         }
-        __wfe();
     }
 }
 
@@ -258,7 +261,7 @@ int main(void)
     detect_and_upgrade_flash_speed();
 
     set_sys_clock_khz(SYS_FREQ_IN_KHZ, true);
-    stdio_init_all();
+    stdio_init_all(); // as before: USB starts on core 0 (its interrupt stays here); core 1 runs tud_task in core1_main
 
 #ifdef START_DELAY
     sleep_ms(2000);
